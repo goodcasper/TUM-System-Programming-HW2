@@ -7,14 +7,11 @@ CXXFLAGS ?= -g -Wall -O2
 CARGO ?= cargo
 RUSTFLAGS ?= -g
 
-# this target should build all executables for all tests
-all:
-	@echo "Please set a concrete build command here"
-	false
+
 
 # C example:
-#all:
-#	$(CC) $(CFLAGS) -o memfs memfs.c `pkg-config fuse --cflags --libs`
+all:
+	$(CC) $(CFLAGS) -o memfs memfs.c `pkg-config fuse --cflags --libs`
 
 # C++ example:
 #all:
@@ -27,3 +24,5 @@ all:
 # Usually there is no need to modify this
 check: all
 	$(MAKE) -C tests check
+clean:
+	$(RM) memfs
