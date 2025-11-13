@@ -792,6 +792,19 @@ static struct fuse_operations memfs_ops = {
     .init     = memfs_init,
     .destroy  = memfs_destroy,
 
+    .getattr  = memfs_getattr,
+    .readdir  = memfs_readdir,
+    .statfs   = memfs_statfs,
+
+    .open     = memfs_open,
+    .read     = memfs_read,
+    .write    = memfs_write,
+    // 建立檔案和建立資料夾的邏輯本質上是一樣的，只是節點型別（mode）不同
+    .create   = memfs_create,
+    .mknod    = memfs_mknod,
+    .mkdir    = memfs_mkdir,
+    .readlink = memfs_readlink,
+    .symlink  = memfs_symlink,
 
 };
 
