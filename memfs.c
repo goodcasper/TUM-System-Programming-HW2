@@ -45,7 +45,6 @@ static memfs_node *g_root = NULL; // 此檔案系統的根目錄
 static const char *memfs_image_path(void) {
     const char *p = getenv("MEMFS_BACKING_FILE"); // 去系統找有沒有這個環境變數 有的話就回傳字串路徑 沒有就回傳NULL
     if (p && *p) return p;
-    if (g_backing_path[0]) return g_backing_path;   // 由 main 設定
     return NULL;                                     // 若沒設定就不持久化
 }
 
@@ -737,7 +736,9 @@ static void *memfs_init(struct fuse_conn_info *conn) {
 
 static void memfs_destroy(void *userdata) {
     (void)userdata;
-    memfs_save_all(); // 將記憶體中的檔案系統寫回磁碟
+    if (memfs_image_path()) {
+        memfs_save_all();  // 只有有指定檔案時才存
+    }
     // optional: free tree
     memfs_free_tree(g_root); // 釋放所有節點的記憶體
 
@@ -767,26 +768,26 @@ static struct fuse_operations memfs_ops = {
 
 int main(int argc, char *argv[]) {
     
-    if (argc >= 2) {
-        // 取得掛載路徑 /mnt/memfs
-        const char *mp = argv[argc - 1]; // FUSE 形式通常最後一個參數是 mountpoint
-        if (mp && mp[0] == '/') {
-            char tmp[4096]; 
-            strncpy(tmp, mp, sizeof(tmp)-1); // 將掛載路徑複製到tmp /mnt/memfs
-            tmp[sizeof(tmp)-1] = '\0';
-            // 取父資料夾
-            char *slash = strrchr(tmp, '/'); // 從tmp字串中找出「最後一個出現的 '/' 字元」的位置
-            if (slash && slash != tmp) {
-                // 原本  /mnt/memfs\0  改成 /mnt\0 後面的memfs還在 只是因為遇到結束字元
-                *slash = '\0'; // 把那個位置改成 '\0'
-                // 此時tmp是 /mnt 
-                // 利用下面函式組成字串 /mnt/memfs.image 存到 g_backing_path sizeof(g_backing_path)是保證寫入長度不會超過這個空間
-                snprintf(g_backing_path, sizeof(g_backing_path), "%s/%s", tmp, "memfs.image");
-            } else {
-                // mountpoint 就在根目錄底下，放 /memfs.image（很少見，但保底）
-                snprintf(g_backing_path, sizeof(g_backing_path), "/memfs.image");
-            }
-        }
-    }
+    // if (argc >= 2) {
+    //     // 取得掛載路徑 /mnt/memfs
+    //     const char *mp = argv[argc - 1]; // FUSE 形式通常最後一個參數是 mountpoint
+    //     if (mp && mp[0] == '/') {
+    //         char tmp[4096]; 
+    //         strncpy(tmp, mp, sizeof(tmp)-1); // 將掛載路徑複製到tmp /mnt/memfs
+    //         tmp[sizeof(tmp)-1] = '\0';
+    //         // 取父資料夾
+    //         char *slash = strrchr(tmp, '/'); // 從tmp字串中找出「最後一個出現的 '/' 字元」的位置
+    //         if (slash && slash != tmp) {
+    //             // 原本  /mnt/memfs\0  改成 /mnt\0 後面的memfs還在 只是因為遇到結束字元
+    //             *slash = '\0'; // 把那個位置改成 '\0'
+    //             // 此時tmp是 /mnt 
+    //             // 利用下面函式組成字串 /mnt/memfs.image 存到 g_backing_path sizeof(g_backing_path)是保證寫入長度不會超過這個空間
+    //             snprintf(g_backing_path, sizeof(g_backing_path), "%s/%s", tmp, "memfs.image");
+    //         } else {
+    //             // mountpoint 就在根目錄底下，放 /memfs.image
+    //             snprintf(g_backing_path, sizeof(g_backing_path), "/memfs.image");
+    //         }
+    //     }
+    // }
     return fuse_main(argc, argv, &memfs_ops, NULL);
 }
