@@ -44,12 +44,12 @@ static memfs_node *g_root = NULL; // 此檔案系統的根目錄
 // 決定要存在哪裡
 static const char *memfs_image_path(void) {
     const char *p = getenv("MEMFS_BACKING_FILE");
-    if (p && *p) return p;          // 1. 先用環境變數（如果有）
+    if (p && *p) return p;         
 
-    if (g_backing_path[0])          // 2. 再用 main 幫我們算好的路徑
+    if (g_backing_path[0])         
         return g_backing_path;
 
-    return NULL;                    // 3. 都沒有就不要持久化
+    return NULL; // 都沒有就不要持久化
 }
 
 
@@ -772,24 +772,22 @@ static struct fuse_operations memfs_ops = {
 
 int main(int argc, char *argv[]) {
     if (argc >= 2) {
-        // FUSE 最後一個參數通常是 mountpoint，例如：
-        //   /tmp/tmp72ugyu4n/memfs_mnt
         const char *mp = argv[argc - 1];
         if (mp && mp[0] == '/') {
             char tmp[4096];
             strncpy(tmp, mp, sizeof(tmp) - 1);
             tmp[sizeof(tmp) - 1] = '\0';
 
-            // 先取得 mountpoint 的父資料夾，例如 /tmp/tmp72ugyu4n
+        
             char *slash = strrchr(tmp, '/');
             const char *parent = NULL;
             if (slash) {
                 if (slash == tmp) {
-                    // mountpoint 直接掛在根底下，例如 /memfs_mnt
+                  
                     parent = "/";
                 } else {
-                    *slash = '\0';      // tmp 現在變成父目錄字串
-                    parent = tmp;       // 例如 "/tmp/tmp72ugyu4n"
+                    *slash = '\0';    
+                    parent = tmp;       
                 }
             } else {
                 parent = "/";
@@ -803,15 +801,13 @@ int main(int argc, char *argv[]) {
             char *slash2 = strrchr(parent_copy, '/');
             const char *base = NULL;
             if (!slash2) {
-                base = parent_copy;     // 很怪但保險
+                base = parent_copy;     
             } else if (slash2[1] == '\0') {
-                base = "root";          // parent == "/" 的情況
+                base = "root";         
             } else {
-                base = slash2 + 1;      // 例如 "tmp72ugyu4n"
+                base = slash2 + 1;     
             }
 
-            // 最終的 backing file 路徑：放在 /tmp 底下，不在 tempdir 裡
-            // 例如：/tmp/memfs_tmp72ugyu4n.image
             snprintf(g_backing_path, sizeof(g_backing_path),
                      "/tmp/memfs_%s.image", base);
         }
