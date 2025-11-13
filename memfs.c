@@ -1,4 +1,4 @@
-#define FUSE_USE_VERSION 29  // FUSE 2.9.x
+#define FUSE_USE_VERSION 29  
 
 #include <fuse.h>
 #include <errno.h>
@@ -12,6 +12,9 @@
 #include <sys/types.h>
 #include <unistd.h>
 #include <stdint.h>
+
+int unused = 0;
+
 
 
 static char g_backing_path[4096] = {0};
@@ -34,14 +37,6 @@ typedef struct memfs_node {
 } memfs_node;
 
 static memfs_node *g_root = NULL; // 此檔案系統的根目錄
-
-/* ==========================================
- *              Persistence (simple)
- *   Format (text, one record per line):
- *   DIR  <fullpath>
- *   FILE <fullpath> <size>\n<hex data line>
- *   LNK  <fullpath> -> <target>
- * ========================================== */
 
  // 實作讓檔案系統如何持久化，也就是把放在記憶體中的檔案系統的檔案寫入到磁碟裡面
  // 寫到硬碟裡要編碼成可儲存的文字格式 從硬碟讀回來時需要解碼函式
@@ -90,9 +85,6 @@ static int hex_decode(const char *in, unsigned char **out, size_t *out_n) {
     return 0;
 }
 
-/* ==========================================
- *              Utility helpers
- * ========================================== */
 
 // 建立新節點
 static memfs_node *memfs_new_node(const char *name, mode_t mode) {
@@ -175,7 +167,7 @@ static int memfs_split_parent_base(const char *path, char **parent_out, char **b
 
 // 根據 node 的 parent 連結，往上回溯整棵樹，把完整路徑組合出來
 static char *memfs_build_fullpath(memfs_node *n) {
-    // build from node->parent chain, join with '/'
+  
     if (!n) return NULL;
     size_t cap = 16;
     size_t len = 0;
@@ -183,7 +175,7 @@ static char *memfs_build_fullpath(memfs_node *n) {
     if (!buf) return NULL;
     buf[0] = '\0';
 
-    // collect names in reverse
+  
     size_t count = 0;
     for (memfs_node *p = n; p; p = p->parent) count++;
 
@@ -192,34 +184,33 @@ static char *memfs_build_fullpath(memfs_node *n) {
     size_t i = 0;
     for (memfs_node *p = n; p; p = p->parent) stack[i++] = p;
 
-    // stack[count-1] is root
-    // start with "/"
+   
     const char *slash = "/";
     size_t need = 1;
     if (len + need + 1 > cap) { cap = (len+need+1)*2; buf = realloc(buf, cap); }
     strcpy(buf, slash);
     len = 1;
 
-    for (ssize_t k = (ssize_t)count-2; k >= 0; --k) { // skip root which has empty name
+    for (ssize_t k = (ssize_t)count-2; k >= 0; --k) { 
         const char *nm = stack[k]->name;
         if (nm && *nm) {
-            need = strlen(nm) + 1; // '/' + name
+            need = strlen(nm) + 1; 
             if (len + need + 1 > cap) { cap = (len+need+1)*2; buf = realloc(buf, cap); }
             if (len > 1 && buf[len-1] != '/') { buf[len++] = '/'; buf[len] = '\0'; }
-            if (len == 1) { /* already '/' */ }
-            if (len == 1 && buf[0] == '/') { /* OK */ }
+            if (len == 1) {}
+            if (len == 1 && buf[0] == '/') {}
             if (len > 1 && buf[len-1] != '/') { buf[len++] = '/'; }
-            // safer: ensure one slash
-            if (len == 1) { /* exactly at "/" */ }
-            // Append name
+           
+            if (len == 1) {}
+            
             if (buf[len-1] != '/') { buf[len++] = '/'; }
-            // fix double slash: simplify approach
+           
         }
     }
 
-    // The above got messy; let's rebuild simply:
+    
     free(buf);
-    size_t total = 1; // starting '/'
+    size_t total = 1;
     for (ssize_t k = (ssize_t)count-2; k >= 0; --k) total += 1 + strlen(stack[k]->name);
     buf = (char*)malloc(total + 1);
     if (!buf) { free(stack); return NULL; }
@@ -277,11 +268,6 @@ static size_t memfs_count_files_and_links(memfs_node *n) {
     return cnt;
 }
 
-
-
-/* ==========================================
- *           Persistence save/load
- * ========================================== */
 
  // 儲存「單一節點」及其子節點
 static int memfs_save_node(FILE *fp, memfs_node *n) {
@@ -346,7 +332,7 @@ static int memfs_make_parents(const char *parent_path) {
     char *dup = strdup(parent_path);
     if (!dup) return -ENOMEM;
 
-    //char build[4096] = "/";
+   
     char *saveptr = NULL;
     char *tok = strtok_r(dup + 1, "/", &saveptr);
     memfs_node *cur = g_root;
@@ -388,7 +374,7 @@ static int memfs_load_all(void) {
     FILE *fp = fopen(img, "r");
     if (!fp) return 0; // no image yet, start fresh
 
-    // fresh tree
+    
     if (g_root) { memfs_free_tree(g_root); g_root = NULL; }
     if (memfs_ensure_root()) { fclose(fp); return -ENOMEM; }
 
@@ -433,7 +419,7 @@ static int memfs_load_all(void) {
             const char *path = p;
             long long sz = atoll(sp + 1);
 
-            // next line is hex data (possibly empty)
+           
             char *hexline = NULL;
             size_t hcap = 0;
             ssize_t hread = getline(&hexline, &hcap, fp);
@@ -474,7 +460,7 @@ static int memfs_load_all(void) {
 // 更新節點時間 ＋ 立即保存到硬碟
 static void memfs_touch_and_save(memfs_node *n) {
     if (n) n->mtime = n->ctime = time(NULL);
-    memfs_save_all(); // best-effort;忽略錯誤
+    memfs_save_all(); 
 }
 
 // 主要功能實作
@@ -717,18 +703,18 @@ static int memfs_statfs(const char *path, struct statvfs *st) {
     (void) path;
     memset(st, 0, sizeof(*st));
 
-    st->f_namemax = 255; // 檔案名稱最大 255 字元
+    st->f_namemax = 255; 
 
-    // 讓 "f_blocks == 使用的位元組數"
+   
     st->f_bsize  = 1; // 基本 block 大小
     st->f_frsize = 1; // 實際使用的 block 大小
 
     // 只計一般檔（不含目錄與 symlink）
     size_t nfiles = memfs_count_regular_files(g_root);
     st->f_files = nfiles;
-    st->f_ffree = 0; // 沒有可用節點數 (因為是 in-memory）
+    st->f_ffree = 0; // 沒有可用節點數 
 
-    // 檔案資料總 bytes（不四捨五入）
+    // 檔案資料總 
     size_t bytes = memfs_sum_file_bytes(g_root);
     st->f_blocks = bytes; // 用了多少 block 1byt=1block
     st->f_bfree  = 0; // 可用block
@@ -737,13 +723,6 @@ static int memfs_statfs(const char *path, struct statvfs *st) {
     return 0;
 }
 
-
-
-
-
-/* ==========================================
- *               FUSE init/destroy
- * ========================================== */
 
 static void *memfs_init(struct fuse_conn_info *conn) {
     (void)conn;
@@ -765,29 +744,7 @@ static void memfs_destroy(void *userdata) {
     g_root = NULL; // 清空全域指標，避免懸掛指標
 }
 
-// static int memfs_detach_child(memfs_node *parent, memfs_node *victim) {
-//     if (!parent || !victim) return -EINVAL;
-//     memfs_node **pp = &parent->children;
-//     while (*pp) {
-//         if (*pp == victim) {
-//             *pp = victim->next;
-//             victim->parent = NULL;
-//             victim->next = NULL;
-//             return 0;
-//         }
-//         pp = &((*pp)->next);
-//     }
-//     return -ENOENT;
-// }
 
-// static int memfs_dir_empty(memfs_node *dir) {
-//     return dir && S_ISDIR(dir->mode) && dir->children == NULL;
-// }
-
-
-
-
-// 告訴FUSE我的檔案系統有哪些功能 每一個功能要呼叫哪個函式去實作
 static struct fuse_operations memfs_ops = {
     .init     = memfs_init,
     .destroy  = memfs_destroy,
@@ -809,7 +766,7 @@ static struct fuse_operations memfs_ops = {
 };
 
 int main(int argc, char *argv[]) {
-    // 你也可以額外插入 "-o", "fsname=memfs" 到 argv 中
+    
     if (argc >= 2) {
         // 取得掛載路徑 /mnt/memfs
         const char *mp = argv[argc - 1]; // FUSE 形式通常最後一個參數是 mountpoint
