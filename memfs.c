@@ -1,243 +1,159 @@
-#define FUSE_USE_VERSION 29  
+#define FUSE_USE_VERSION 29
 
 #include <fuse.h>
 #include <errno.h>
-#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
-#include <ctype.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
-#include <stdint.h>
 
+// 這個檔案系統使用的資料結構 每個節點代表目錄或檔案
+typedef struct node {
+    char *name;
+    // metadata
+    mode_t mode; // 檔案類型 權限
+    uid_t uid; // user id (誰擁有這個檔案)
+    gid_t gid; // group id 
+    time_t atime, mtime, ctime; // access, modify, change
+    off_t size; // file size
 
+    char *data;      // regular file content
+    char *linkto;    // symlink target
 
+    // 結構關係
+    struct node *parent;
+    struct node *children;
+    struct node *next;
+} node;
 
+static node *root = NULL; // 檔案系統的根節點
+static char backing_path[4096] = {0}; // 存在硬碟的路徑位置
 
-static char g_backing_path[4096] = {0};
-
-// 定義此file system 的 data structure
-// 此node用來表示一個檔案 資料夾 符號連結（symlink 指向另一個檔案或資料夾）
-typedef struct memfs_node {
-    char               *name; // 節點名稱
-    mode_t              mode; // 檔案形態(檔案/資料夾/符號連結)與權限 
-    uid_t               uid; // 檔案的擁有者
-    gid_t               gid; // 群組
-    time_t              atime, mtime, ctime; // 存取/改變/修改(狀態) 時間
-    off_t               size; // 檔案大小或是symlink目標字串長度
-    char               *data;      // 檔案內容存放處 若此node是資料夾就為NULL
-    char               *linkto;    // symlink 指向的檔案路徑
-
-    struct memfs_node  *parent;    // 指向父節點 用於往上找目錄 NULL for root
-    struct memfs_node  *children;  // 若是資料夾 這裡是第一個子節點
-    struct memfs_node  *next;      // 同一目錄下 下一個 file/dir
-} memfs_node;
-
-static memfs_node *g_root = NULL; // 此檔案系統的根目錄
-
- // 實作讓檔案系統如何持久化，也就是把放在記憶體中的檔案系統的檔案寫入到磁碟裡面
- // 寫到硬碟裡要編碼成可儲存的文字格式 從硬碟讀回來時需要解碼函式
-
-// 決定要存在哪裡
-static const char *memfs_image_path(void) {
+// 決定filesystem 持久化檔案（image file)路徑
+static const char *image_path(void) {
     const char *p = getenv("MEMFS_BACKING_FILE");
-    if (p && *p) return p;         
-
-    if (g_backing_path[0])         
-        return g_backing_path;
-
-    return NULL; // 都沒有就不要持久化
+    if (p && *p) return p;
+    return backing_path[0] ? backing_path : NULL;
 }
 
-
-
-// 把原始資料轉換成文字(十六進位) 目的是把原始資料(二進位)轉成文字格式 避免亂碼/格式破壞
-static void hex_encode(const unsigned char *in, size_t n, char **out) {
-    static const char *hex = "0123456789abcdef";
-    *out = (char*)malloc(n*2 + 1);
-    if (!*out) return;
-    for (size_t i = 0; i < n; ++i) {
-        (*out)[2*i]   = hex[(in[i] >> 4) & 0xF];
-        (*out)[2*i+1] = hex[in[i] & 0xF];
-    }
-    (*out)[n*2] = '\0';
-}
-
-// 把十六進位字元 轉成實際代表的數字
-static int hex_val(char c) {
-    if ('0'<=c && c<='9') return c - '0';
-    if ('a'<=c && c<='f') return c - 'a' + 10;
-    if ('A'<=c && c<='F') return c - 'A' + 10;
-    return -1;
-}
-
-// 把 hex 文字解回原始 bytes 這是讀檔時用的
-static int hex_decode(const char *in, unsigned char **out, size_t *out_n) {
-    size_t len = strlen(in);
-    if (len % 2) return -1;
-    *out = (unsigned char*)malloc(len/2);
-    if (!*out) return -1;
-    for (size_t i = 0; i < len; i+=2) {
-        int hi = hex_val(in[i]);
-        int lo = hex_val(in[i+1]);
-        if (hi < 0 || lo < 0) { free(*out); return -1; }
-        (*out)[i/2] = (unsigned char)((hi<<4) | lo);
-    }
-    *out_n = len/2;
-    return 0;
-}
-
-
-// 建立新節點
-static memfs_node *memfs_new_node(const char *name, mode_t mode) {
-    memfs_node *n = (memfs_node*)calloc(1, sizeof(*n)); //配置一個node的記憶體空間 把內容全部初始化為0 同時也在heap建立了node物件
+// 建立一個節點並初始化內容
+static node *new_node(const char *name, mode_t mode) {
+    node *n = calloc(1, sizeof(node)); // 配置一個大小為node的記憶體空間 且初始化為0
     if (!n) return NULL;
-    n->name = strdup(name ? name : ""); // name非空的話就把它存到新節點n的name
+    n->name = strdup(name ? name : "");
+    if (!n->name) { free(n); return NULL; }
+
     n->mode = mode;
-    n->uid  = getuid(); // 取得目前使用者的ID
-    n->gid  = getgid(); // 取得目前群組的ID
+    n->uid = getuid();
+    n->gid = getgid();
     n->atime = n->mtime = n->ctime = time(NULL);
     return n;
 }
 
-// 把子節點加入某個目錄
-static void memfs_add_child(memfs_node *dir, memfs_node *child) {
+// 確保root存在
+static int ensure_root(void) {
+    if (root) return 0;
+    root = new_node("", S_IFDIR | 0755);
+    return root ? 0 : -ENOMEM;
+}
+
+// 加入child子節點 (頭插法)
+static void add_child(node *dir, node *child) {
     child->parent = dir;
-    child->next = dir->children; // 把child加入到children list最前面 (指向兄弟)
+    child->next = dir->children;
     dir->children = child;
 }
 
-// 尋找目錄裡面是否存在某個檔名 回傳該檔名的node
-static memfs_node *memfs_find_child(memfs_node *dir, const char *name) {
-    for (memfs_node *c = dir->children; c; c = c->next) {
+// 尋找節點
+static node *find_child(node *dir, const char *name) {
+    for (node *c = dir->children; c; c = c->next)
         if (strcmp(c->name, name) == 0) return c;
-    }
     return NULL;
 }
 
-// 根據一個完整路徑 回傳對應的node指標
-static memfs_node *memfs_resolve(const char *path) {
-    if (!path || path[0] != '/') return NULL; // 路徑為空 or 不是以絕對路徑開頭就回傳
-    if (strcmp(path, "/") == 0) return g_root; // 如果path是要根路徑 直接回傳root
+// 輸入路徑 回傳對應的節點
+static node *resolve_path(const char *path) {
+    if (!path || path[0] != '/') return NULL; // path是空 or 不是絕對路徑就回傳
+    if (strcmp(path, "/") == 0) return root; // 看是否是根節點
 
-    char *tmp = strdup(path); // 複製字串到tmp 避免修改到原字串
+    char *tmp = strdup(path); // 配置記憶體並複製內容
     if (!tmp) return NULL;
 
-    memfs_node *cur = g_root;
-    char *saveptr = NULL;
-    // 逐層解析目錄名稱 strtok是用來切割字串的函式
-    for (char *tok = strtok_r(tmp + 1, "/", &saveptr); tok; tok = strtok_r(NULL, "/", &saveptr)) {
-        if (!S_ISDIR(cur->mode)) { cur = NULL; break; }
-        cur = memfs_find_child(cur, tok);
-        if (!cur) break;
+    node *cur = root;
+    char *save = NULL; // 保存解析進度的指標
+
+    for (char *tok = strtok_r(tmp + 1, "/", &save); tok; tok = strtok_r(NULL, "/", &save)) {
+        if (!cur || !S_ISDIR(cur->mode)) { cur = NULL; break; } // cur是空的(不存在) or 不是資料夾 就會break
+        cur = find_child(cur, tok); // 在某個目錄裡找名字符合的子節點
     }
     free(tmp);
-    return cur; // 回傳對應的節點
+    return cur;
 }
 
-// 把一個路徑分成 parent path 跟 filename (/a/b/c.txt parent path:/a/b base out: c.txt)
-static int memfs_split_parent_base(const char *path, char **parent_out, char **base_out) {
+// 切割路徑 分成父目錄和檔名
+static int split_parent_base(const char *path, char **parent_out, char **base_out) {
     if (!path || path[0] != '/') return -EINVAL;
-    // 去除尾端連續的 '/'（但保留單獨 "/"）
-    size_t L = strlen(path);
-    while (L > 1 && path[L-1] == '/') L--;
-    char *dup = strndup(path, L);
-    if (!dup) return -ENOMEM;
 
-    if (strcmp(dup, "/") == 0) {  // 不能在根目錄本身做 create/mkdir
-        free(dup);
-        return -EINVAL;
-    }
+    size_t len = strlen(path);
+    while (len > 1 && path[len - 1] == '/') len--;
+
+    char *dup = strndup(path, len);
+    if (!dup) return -ENOMEM;
+    if (strcmp(dup, "/") == 0) { free(dup); return -EINVAL; }
 
     char *slash = strrchr(dup, '/');
     if (!slash) { free(dup); return -EINVAL; }
+
     char *base = slash + 1;
     *slash = '\0';
-    const char *parent_tmp = (*dup) ? dup : "/";
 
     if (strlen(base) > 255) { free(dup); return -ENAMETOOLONG; }
 
-    *parent_out = strdup(parent_tmp);
-    *base_out   = strdup(base);
+    *parent_out = strdup(*dup ? dup : "/");
+    *base_out = strdup(base);
     free(dup);
+
     if (!*parent_out || !*base_out) {
-        free(*parent_out); free(*base_out);
+        free(*parent_out);
+        free(*base_out);
         return -ENOMEM;
     }
     return 0;
 }
 
-// 根據 node 的 parent 連結，往上回溯整棵樹，把完整路徑組合出來
-static char *memfs_build_fullpath(memfs_node *n) {
-  
-    if (!n) return NULL;
-    size_t cap = 16;
-    size_t len = 0;
-    char *buf = (char*)malloc(cap);
-    if (!buf) return NULL;
-    buf[0] = '\0';
+// 建立child node 1.解析path 2.檢查合法性 3.建立node 4.掛到tree上
+static int create_child(const char *path, mode_t mode, node **out) {
+    char *parent = NULL, *base = NULL;
+    int r = split_parent_base(path, &parent, &base);
+    if (r) return r;
 
-  
-    size_t count = 0;
-    for (memfs_node *p = n; p; p = p->parent) count++;
+    node *p = resolve_path(parent);
+    if (!p) { free(parent); free(base); return -ENOENT; }
+    if (!S_ISDIR(p->mode)) { free(parent); free(base); return -ENOTDIR; } // 不是目錄
+    if (find_child(p, base)) { free(parent); free(base); return -EEXIST; } // 不允許重複
 
-    memfs_node **stack = (memfs_node**)malloc(sizeof(memfs_node*) * count);
-    if (!stack) { free(buf); return NULL; }
-    size_t i = 0;
-    for (memfs_node *p = n; p; p = p->parent) stack[i++] = p;
+    node *n = new_node(base, mode);
+    if (!n) { free(parent); free(base); return -ENOMEM; }
 
-   
-    const char *slash = "/";
-    size_t need = 1;
-    if (len + need + 1 > cap) { cap = (len+need+1)*2; buf = realloc(buf, cap); }
-    strcpy(buf, slash);
-    len = 1;
+    add_child(p, n);
+    if (out) *out = n;
 
-    for (ssize_t k = (ssize_t)count-2; k >= 0; --k) { 
-        const char *nm = stack[k]->name;
-        if (nm && *nm) {
-            need = strlen(nm) + 1; 
-            if (len + need + 1 > cap) { cap = (len+need+1)*2; buf = realloc(buf, cap); }
-            if (len > 1 && buf[len-1] != '/') { buf[len++] = '/'; buf[len] = '\0'; }
-            if (len == 1) {}
-            if (len == 1 && buf[0] == '/') {}
-            if (len > 1 && buf[len-1] != '/') { buf[len++] = '/'; }
-           
-            if (len == 1) {}
-            
-            if (buf[len-1] != '/') { buf[len++] = '/'; }
-           
-        }
-    }
-
-    
-    free(buf);
-    size_t total = 1;
-    for (ssize_t k = (ssize_t)count-2; k >= 0; --k) total += 1 + strlen(stack[k]->name);
-    buf = (char*)malloc(total + 1);
-    if (!buf) { free(stack); return NULL; }
-    size_t pos = 0;
-    buf[pos++] = '/';
-    for (ssize_t k = (ssize_t)count-2; k >= 0; --k) {
-        size_t nlen = strlen(stack[k]->name);
-        if (pos > 1) buf[pos++] = '/';
-        memcpy(buf + pos, stack[k]->name, nlen);
-        pos += nlen;
-    }
-    buf[pos] = '\0';
-    free(stack);
-    return buf;
+    free(parent);
+    free(base);
+    return 0;
 }
 
-// 遞迴釋放整棵以 n 為根節點的檔案系統樹（包含所有子目錄、檔案、symlink、資料）
-static void memfs_free_tree(memfs_node *n) {
+// 把整個file system從某個節點開始free掉
+static void free_tree(node *n) {
     if (!n) return;
-    for (memfs_node *c = n->children; c; ) {
-        memfs_node *next = c->next;
-        memfs_free_tree(c);
+    for (node *c = n->children; c;) {
+        node *next = c->next;
+        free_tree(c);
         c = next;
     }
     free(n->name);
@@ -246,50 +162,113 @@ static void memfs_free_tree(memfs_node *n) {
     free(n);
 }
 
-// 統計這棵樹有幾個節點
-static size_t memfs_count_nodes(memfs_node *n) {
+// 計算整體檔案大小
+static size_t sum_file_bytes(node *n) {
     if (!n) return 0;
-    size_t cnt = 1;
-    for (memfs_node *c = n->children; c; c = c->next) cnt += memfs_count_nodes(c);
-    return cnt;
-}
-
-// 計算整個檔案系統中，所有普通檔案（regular files）的總大小（byte 數合計）
-static size_t memfs_sum_file_bytes(memfs_node *n) {
-    if (!n) return 0;
-    size_t sum = 0;
-    if (S_ISREG(n->mode)) sum += (size_t)n->size;
-    for (memfs_node *c = n->children; c; c = c->next) sum += memfs_sum_file_bytes(c);
+    size_t sum = S_ISREG(n->mode) ? (size_t)n->size : 0;
+    for (node *c = n->children; c; c = c->next) sum += sum_file_bytes(c);
     return sum;
 }
 
-// 計算整個系統中，一共有幾個「檔案（file）」加上「符號連結（symlink）」。
-static size_t memfs_count_files_and_links(memfs_node *n) {
+// 計算檔案數量
+static size_t count_regular_files(node *n) {
     if (!n) return 0;
-    size_t cnt = 0;
-    if (S_ISREG(n->mode) || S_ISLNK(n->mode)) cnt += 1;
-    for (memfs_node *c = n->children; c; c = c->next)
-        cnt += memfs_count_files_and_links(c);
+    size_t cnt = S_ISREG(n->mode) ? 1 : 0;
+    for (node *c = n->children; c; c = c->next) cnt += count_regular_files(c);
     return cnt;
 }
 
+// 輸入node 輸出路徑 主要使用在保存檔案時會使用到路徑
+static char *build_fullpath(node *n) {
+    if (!n) return NULL;
+    if (!n->parent) return strdup("/");
 
- // 儲存「單一節點」及其子節點
-static int memfs_save_node(FILE *fp, memfs_node *n) {
+    size_t depth = 0, total = 1;
+    for (node *p = n; p && p->parent; p = p->parent) {
+        depth++;
+        total += strlen(p->name) + 1;
+    }
+
+    node **stk = malloc(depth * sizeof(*stk));
+    if (!stk) return NULL;
+
+    size_t i = 0;
+    for (node *p = n; p && p->parent; p = p->parent) stk[i++] = p;
+
+    char *buf = malloc(total + 1);
+    if (!buf) { free(stk); return NULL; }
+
+    size_t pos = 0;
+    buf[pos++] = '/';
+    for (ssize_t k = (ssize_t)depth - 1; k >= 0; --k) {
+        size_t l = strlen(stk[k]->name);
+        memcpy(buf + pos, stk[k]->name, l);
+        pos += l;
+        if (k) buf[pos++] = '/';
+    }
+    buf[pos] = '\0';
+
+    free(stk);
+    return buf;
+}
+
+// binary資料轉為hex 目的是寫入文字檔(debug方便)
+static void hex_encode(const unsigned char *in, size_t n, char **out) {
+    static const char *hex = "0123456789abcdef";
+    *out = malloc(n * 2 + 1);
+    if (!*out) return;
+    for (size_t i = 0; i < n; ++i) {
+        (*out)[2 * i]     = hex[(in[i] >> 4) & 0xF];
+        (*out)[2 * i + 1] = hex[in[i] & 0xF];
+    }
+    (*out)[n * 2] = '\0';
+}
+
+// 將單一 hex 字元轉為數值（0 ~ 15）
+static int hex_val(char c) {
+    if ('0' <= c && c <= '9') return c - '0';
+    if ('a' <= c && c <= 'f') return c - 'a' + 10;
+    if ('A' <= c && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+// 將 hex 字串還原為 binary 資料
+static int hex_decode(const char *in, unsigned char **out, size_t *out_n) {
+    size_t len = strlen(in);
+    if (len % 2) return -1;
+
+    *out = malloc(len / 2);
+    if (!*out) return -1;
+
+    for (size_t i = 0; i < len; i += 2) {
+        int hi = hex_val(in[i]);
+        int lo = hex_val(in[i + 1]);
+        if (hi < 0 || lo < 0) {
+            free(*out);
+            return -1;
+        }
+        (*out)[i / 2] = (unsigned char)((hi << 4) | lo);
+    }
+    *out_n = len / 2;
+    return 0;
+}
+
+// 把一個node(含子樹)寫成文字格式存到檔案
+static int save_node(FILE *fp, node *n) {
     if (!n) return 0;
-    // compute full path
-    char *path = memfs_build_fullpath(n);
+
+    char *path = build_fullpath(n);
     if (!path) return -ENOMEM;
 
-    if (S_ISDIR(n->mode)) {
+    if (S_ISDIR(n->mode)) { // 目錄
         fprintf(fp, "DIR %s\n", path);
-    } else if (S_ISLNK(n->mode)) {
+    } else if (S_ISLNK(n->mode)) { // 存著路徑的檔案
         fprintf(fp, "LNK %s -> %s\n", path, n->linkto ? n->linkto : "");
-    } else if (S_ISREG(n->mode)) {
+    } else if (S_ISREG(n->mode)) { // 檔案
         fprintf(fp, "FILE %s %lld\n", path, (long long)n->size);
         if (n->size > 0 && n->data) {
             char *hex = NULL;
-            hex_encode((unsigned char*)n->data, (size_t)n->size, &hex);
+            hex_encode((unsigned char *)n->data, (size_t)n->size, &hex);
             if (!hex) { free(path); return -ENOMEM; }
             fprintf(fp, "%s\n", hex);
             free(hex);
@@ -297,149 +276,131 @@ static int memfs_save_node(FILE *fp, memfs_node *n) {
             fprintf(fp, "\n");
         }
     }
+
     free(path);
 
-    for (memfs_node *c = n->children; c; c = c->next) {
-        int r = memfs_save_node(fp, c);
+    for (node *c = n->children; c; c = c->next) {
+        int r = save_node(fp, c); // 先寫自己在寫child (preorder)
         if (r) return r;
     }
     return 0;
 }
 
-// 儲存整棵樹 也就是整個檔案系統
-static int memfs_save_all(void) {
-    const char *img = memfs_image_path();
+// tree -> 檔案
+static int save_all(void) {
+    const char *img = image_path();
     if (!img) return 0;
+
     FILE *fp = fopen(img, "w");
     if (!fp) return -errno;
 
-    int r = memfs_save_node(fp, g_root);
-    fflush(fp);
-    int fd = fileno(fp);
-    if (fd >= 0) fsync(fd);   // 關鍵：確保落盤
+    int r = save_node(fp, root);
+    fflush(fp); // 把user space的buffer內容推到kernel
+    int fd = fileno(fp); // 把 FILE *fp 轉成「底層的 file descriptor（整數）」
+    if (fd >= 0) fsync(fd); // 把資料從kernel 寫到硬碟
     fclose(fp);
     return r;
 }
 
-// 確保整個檔案系統有跟目錄
-static int memfs_ensure_root(void) {
-    if (!g_root) {
-        g_root = memfs_new_node("", S_IFDIR | 0755);
-        if (!g_root) return -ENOMEM;
-    }
-    return 0;
-}
+// 確保路徑存在 不存在就建立
+static int ensure_dir_path(const char *path) {
+    if (!path || strcmp(path, "/") == 0) return 0;
 
-// 確保某個路徑的上層資料夾都存在，如果不存在就自動建立
-static int memfs_make_parents(const char *parent_path) {
-    // create intermediate directories if missing (for robustness)
-    if (!parent_path || strcmp(parent_path, "/") == 0) return 0;
-    char *dup = strdup(parent_path);
+    char *dup = strdup(path);
     if (!dup) return -ENOMEM;
 
-   
-    char *saveptr = NULL;
-    char *tok = strtok_r(dup + 1, "/", &saveptr);
-    memfs_node *cur = g_root;
-    while (tok) {
-        memfs_node *child = memfs_find_child(cur, tok);
+    node *cur = root;
+    char *save = NULL;
+    for (char *tok = strtok_r(dup + 1, "/", &save); tok; tok = strtok_r(NULL, "/", &save)) {
+        node *child = find_child(cur, tok);
         if (!child) {
-            // create dir
-            memfs_node *d = memfs_new_node(tok, S_IFDIR | 0755);
-            if (!d) { free(dup); return -ENOMEM; }
-            memfs_add_child(cur, d);
-            cur = d;
-        } else {
-            cur = child;
+            child = new_node(tok, S_IFDIR | 0755);
+            if (!child) { free(dup); return -ENOMEM; }
+            add_child(cur, child);
         }
-        tok = strtok_r(NULL, "/", &saveptr);
+        cur = child;
     }
+
     free(dup);
     return 0;
 }
 
-// 在某個目錄下，建立一個新的檔案/資料夾/符號連結節點
-static int memfs_create_at(const char *parent_path, const char *base, mode_t mode, memfs_node **out) {
-    memfs_node *parent = memfs_resolve(parent_path);
-    if (!parent) return -ENOENT;
-    if (!S_ISDIR(parent->mode)) return -ENOTDIR;
-    if (memfs_find_child(parent, base)) return -EEXIST;
+// 文字檔案 變回檔案系統 1.一行一行讀 2.每行依照dir/link/file建立node
+static int load_all(void) {
+    const char *img = image_path();
+    if (!img) return 0;
 
-    memfs_node *n = memfs_new_node(base, mode);
-    if (!n) return -ENOMEM;
-    memfs_add_child(parent, n);
-    if (out) *out = n;
-    return 0;
-}
-
-// 從硬碟上的「持久化映像檔」把整個記憶體檔案系統載回來，重建樹狀結構與檔案內容
-static int memfs_load_all(void) {
-    const char *img = memfs_image_path();
-    if (!img) return 0;    
     FILE *fp = fopen(img, "r");
-    if (!fp) return 0; // no image yet, start fresh
+    if (!fp) return 0;
 
-    
-    if (g_root) { memfs_free_tree(g_root); g_root = NULL; }
-    if (memfs_ensure_root()) { fclose(fp); return -ENOMEM; }
+    if (root) { free_tree(root); root = NULL; }
+    if (ensure_root()) { fclose(fp); return -ENOMEM; }
 
     char *line = NULL;
     size_t cap = 0;
-    ssize_t nread;
 
-    while ((nread = getline(&line, &cap, fp)) != -1) {
-        if (nread > 0 && (line[nread-1] == '\n' || line[nread-1] == '\r')) line[nread-1] = '\0';
+    while (getline(&line, &cap, fp) != -1) {
+        size_t L = strlen(line);
+        while (L && (line[L - 1] == '\n' || line[L - 1] == '\r')) line[--L] = '\0';
+
         if (strncmp(line, "DIR ", 4) == 0) {
             const char *path = line + 4;
-            if (strcmp(path, "/") == 0) continue; // root exists
-            char *parent, *base;
-            if (memfs_split_parent_base(path, &parent, &base) == 0) {
-                memfs_make_parents(parent);
-                memfs_create_at(parent, base, S_IFDIR | 0755, NULL);
-                free(parent); free(base);
+            if (strcmp(path, "/") == 0) continue;
+
+            char *parent = NULL, *base = NULL;
+            if (split_parent_base(path, &parent, &base) == 0) {
+                ensure_dir_path(parent);
+                create_child(path, S_IFDIR | 0755, NULL);
+                free(parent);
+                free(base);
             }
         } else if (strncmp(line, "LNK ", 4) == 0) {
-            // format: LNK <fullpath> -> <target>
             char *arrow = strstr(line + 4, " -> ");
             if (!arrow) continue;
+
             *arrow = '\0';
             const char *path = line + 4;
             const char *target = arrow + 4;
-            char *parent, *base;
-            if (memfs_split_parent_base(path, &parent, &base) == 0) {
-                memfs_make_parents(parent);
-                memfs_node *n = NULL;
-                if (memfs_create_at(parent, base, S_IFLNK | 0777, &n) == 0) {
+
+            node *n = NULL;
+            char *parent = NULL, *base = NULL;
+            if (split_parent_base(path, &parent, &base) == 0) {
+                ensure_dir_path(parent);
+                if (create_child(path, S_IFLNK | 0777, &n) == 0) {
                     n->linkto = strdup(target);
                     n->size = n->linkto ? (off_t)strlen(n->linkto) : 0;
                 }
-                free(parent); free(base);
+                free(parent);
+                free(base);
             }
         } else if (strncmp(line, "FILE ", 5) == 0) {
-            // FILE <path> <size>
             char *p = line + 5;
             char *sp = strrchr(p, ' ');
             if (!sp) continue;
+
             *sp = '\0';
             const char *path = p;
             long long sz = atoll(sp + 1);
 
-           
             char *hexline = NULL;
             size_t hcap = 0;
-            ssize_t hread = getline(&hexline, &hcap, fp);
-            if (hread > 0 && (hexline[hread-1] == '\n' || hexline[hread-1] == '\r')) hexline[hread-1] = '\0';
+            if (getline(&hexline, &hcap, fp) == -1) hexline = strdup("");
+            if (hexline) {
+                size_t HL = strlen(hexline);
+                while (HL && (hexline[HL - 1] == '\n' || hexline[HL - 1] == '\r')) hexline[--HL] = '\0';
+            }
 
-            char *parent, *base;
-            if (memfs_split_parent_base(path, &parent, &base) == 0) {
-                memfs_make_parents(parent);
-                memfs_node *n = NULL;
-                if (memfs_create_at(parent, base, S_IFREG | 0644, &n) == 0) {
+            node *n = NULL;
+            char *parent = NULL, *base = NULL;
+            if (split_parent_base(path, &parent, &base) == 0) {
+                ensure_dir_path(parent);
+                if (create_child(path, S_IFREG | 0644, &n) == 0) {
                     n->size = (off_t)sz;
                     if (sz > 0 && hexline) {
-                        unsigned char *raw = NULL; size_t raw_n = 0;
+                        unsigned char *raw = NULL;
+                        size_t raw_n = 0;
                         if (hex_decode(hexline, &raw, &raw_n) == 0) {
-                            n->data = (char*)malloc(raw_n);
+                            n->data = malloc(raw_n);
                             if (n->data) {
                                 memcpy(n->data, raw, raw_n);
                                 n->size = (off_t)raw_n;
@@ -452,322 +413,214 @@ static int memfs_load_all(void) {
                         }
                     }
                 }
-                free(parent); free(base);
+                free(parent);
+                free(base);
             }
             free(hexline);
         }
     }
+
     free(line);
     fclose(fp);
     return 0;
 }
 
-// 更新節點時間 ＋ 立即保存到硬碟
-static void memfs_touch_and_save(memfs_node *n) {
-    if (n) n->mtime = n->ctime = time(NULL);
-    memfs_save_all(); 
+// 更新時間並存檔
+static void touch_and_save(node *n) {
+    if (n) n->mtime = n->ctime = time(NULL); // 把time的值賦予給n->ctime再賦予給n->mtime
+    save_all();
 }
 
-// 主要功能實作
-
-// 根據path找到對應的檔案(節點)的stat給系統使用
+// 輸入檔案路徑 把資訊寫入到stat (struct stat是POSIX定義好的結構)
 static int memfs_getattr(const char *path, struct stat *stbuf) {
-    memset(stbuf, 0, sizeof(*stbuf)); // 將stbuf這塊記憶體位址的值都變成0
-    memfs_node *n = memfs_resolve(path); // 根據路徑回傳對應的node指標
-    if (!n) return -ENOENT; // Error NO ENTry 找不到這個檔案或目錄
+    memset(stbuf, 0, sizeof(*stbuf));
+    node *n = resolve_path(path);
+    if (!n) return -ENOENT;
 
-    stbuf->st_mode  = n->mode; // 包含檔案型態+權限 (如S_IFDIR | 0755)
-    stbuf->st_nlink = S_ISDIR(n->mode) ? 2 : 1; // 資料夾有兩個硬連結 (自己和父目錄指向的)
+    stbuf->st_mode  = n->mode;
+    stbuf->st_nlink = S_ISDIR(n->mode) ? 2 : 1;
     stbuf->st_uid   = n->uid;
     stbuf->st_gid   = n->gid;
     stbuf->st_size  = n->size;
     stbuf->st_atime = n->atime;
     stbuf->st_mtime = n->mtime;
     stbuf->st_ctime = n->ctime;
-    stbuf->st_ino   = (ino_t)(uintptr_t)n; // simple and unique in-process
+    stbuf->st_ino   = (ino_t)(uintptr_t)n;
     return 0;
 }
 
-// 回傳指定目錄下的所有子項目 （輸入ls指令會對應到這個函式)
+// 列出該目錄下有哪些東西
 static int memfs_readdir(const char *path, void *buf, fuse_fill_dir_t filler,
                          off_t offset, struct fuse_file_info *fi) {
-    (void) offset; (void) fi;
-    memfs_node *dir = memfs_resolve(path); // 根據路徑回傳對應的node指標
-    if (!dir) return -ENOENT; // 沒這個目錄就回傳失敗
-    if (!S_ISDIR(dir->mode)) return -ENOTDIR; // 如果不是目錄就回傳失敗
+    (void)offset;
+    (void)fi;
 
-    
-    filler(buf, ".",  NULL, 0); // 把自己加入到結果(即最後要顯示的)
-    filler(buf, "..", NULL, 0); // 把上一層目錄加到結果
-    for (memfs_node *c = dir->children; c; c = c->next) {
-        filler(buf, c->name, NULL, 0); // 把該目錄的所有子節點也就是檔案 加到結果
-    }
-    // 經過filter後FUSE會回傳給ls 之後螢幕就會輸出結果的內容
+    node *dir = resolve_path(path);
+    if (!dir) return -ENOENT;
+    if (!S_ISDIR(dir->mode)) return -ENOTDIR;
+
+    filler(buf, ".", NULL, 0);
+    filler(buf, "..", NULL, 0);
+    for (node *c = dir->children; c; c = c->next)
+        filler(buf, c->name, NULL, 0); // 透過filler把名稱填到buffer中
     return 0;
 }
 
-// 負責確認檔案存在、型態正確，更新時間
+// 檢查是否為檔案 更新存取時間
 static int memfs_open(const char *path, struct fuse_file_info *fi) {
-    (void)fi; // fi 是 FUSE 傳進來的檔案資訊（flags、file handle 等） 這裡暫時沒用到，所以 (void)fi 用來避免 compiler 警告
-    memfs_node *n = memfs_resolve(path); // 根據路徑回傳對應的node指標
-    if (!n) return -ENOENT;
-    if (!S_ISREG(n->mode)) return -EISDIR; // 檢查是否打開的是一個正規檔案 (reglur file)
-    n->atime = time(NULL); // 拿到從過去某個時間點到現在的秒數 (即可以轉成現在的時間)
-    return 0;
-}
-
-// 從指定的路徑中讀取資料 複製到 FUSE buffer 並回傳實際讀取的位元組數
-// buf 資料要填進去的地方 size是希望使用者讀取幾個bytes offset是從檔案的第幾個位元開始讀
-static int memfs_read(const char *path, char *buf, size_t size, off_t offset,
-                      struct fuse_file_info *fi) {
-    (void)fi; // 暫時沒用到 忽略
-    memfs_node *n = memfs_resolve(path); // 利用路徑找到這個檔案的節點
+    (void)fi;
+    node *n = resolve_path(path);
     if (!n) return -ENOENT;
     if (!S_ISREG(n->mode)) return -EISDIR;
-
-    if ((off_t)offset >= n->size) return 0; // 判斷讀取位置是否超過檔案大小
-    size_t avail = (size_t)(n->size - offset); // avail紀錄還有多少bytes可以讀
-    size_t tocpy = size < avail ? size : avail; // 哪個比較小就讀哪個 避免超出
-    if (tocpy && n->data) memcpy(buf, n->data + offset, tocpy); // 把記憶體節點中的資料搬到buf
     n->atime = time(NULL);
-    return (int)tocpy;
+    return 0;
 }
 
+// 把資料讀出來 (把資料copy到使用者的buffer)
+static int memfs_read(const char *path, char *buf, size_t size, off_t offset,
+                      struct fuse_file_info *fi) {
+    (void)fi;
+    node *n = resolve_path(path);
+    if (!n) return -ENOENT;
+    if (!S_ISREG(n->mode)) return -EISDIR;
+    if (offset >= n->size) return 0; // offset == 從哪個位置開始
 
-// 把使用者寫入的資料(buf)存到檔案節點中 並存到硬碟
-// path 路徑 buf 資料來源 size 寫入幾個位元組 offset從檔案的第幾個位元組開始寫
+    size_t avail = (size_t)(n->size - offset); // 剩多少資料可以讀
+    size_t nread = size < avail ? size : avail; // 實際要讀多少
+    if (nread && n->data) memcpy(buf, n->data + offset, nread); // 從n->data+offset開始讀nread到buf
+    n->atime = time(NULL);
+    return (int)nread;
+}
+
+// 資料寫進filesystem
 static int memfs_write(const char *path, const char *buf, size_t size, off_t offset,
                        struct fuse_file_info *fi) {
     (void)fi;
-    memfs_node *n = memfs_resolve(path); // 取得該路徑的節點
+    node *n = resolve_path(path);
     if (!n) return -ENOENT;
-    if (!S_ISREG(n->mode)) return -EISDIR; // 確認是否為正規檔案
+    if (!S_ISREG(n->mode)) return -EISDIR;
 
-    off_t end = offset + (off_t)size; // 計算寫入後檔案的最終大小
-    if (end > n->size) { // 比原本的檔案大 需要增加記憶體
-        char *newdata = (char*)realloc(n->data, (size_t)end); // 將原始資料大小擴增到end
+    off_t end = offset + (off_t)size;
+    if (end > n->size) {
+        char *newdata = realloc(n->data, (size_t)end);
         if (!newdata && size > 0) return -ENOMEM;
+
         n->data = newdata;
-        
-        // 如果offset大於目前的size就 代表中間是空的要補0 
-        // 系統允許寫到後面超出記憶體大小的地方
-        if (offset > n->size) {
-            // 從p1的位置開始填p3個0
-            memset(n->data + n->size, 0, (size_t)(offset - n->size));
-        }
-        n->size = end; // 更新
+        if (offset > n->size) // 要寫入的offset比檔案大小大 要補0
+            memset(n->data + n->size, 0, (size_t)(offset - n->size)); // 原本資料結尾到 offset 之間的空間全部補成 0
+        n->size = end;
     }
 
-    if (size > 0) memcpy(n->data + offset, buf, size); // 將要寫入的內容複製到該寫入的位置
-    n->mtime = n->ctime = time(NULL); // inode metadata（如 size、內容）改變 所以 ctime 也更新
-    memfs_save_all(); // 儲存整個檔案系統 原因是這樣實作簡單
-    return (int)size; // 回傳寫入幾個位元組
+    if (size > 0) memcpy(n->data + offset, buf, size); // 把 buf 裡的 size 個 byte 複製到 n->data 的第 offset 個位置開始
+    save_all();
+    return (int)size;
 }
 
-// 建立新檔案
+// FUSE create callback，建立一個節點 
 static int memfs_create(const char *path, mode_t mode, struct fuse_file_info *fi) {
     (void)fi;
-    char *parent = NULL, *base = NULL;
-    int r = memfs_split_parent_base(path, &parent, &base); // 把路徑分成parent跟base
-    if (r) return r;
-
-    memfs_node *p = memfs_resolve(parent); //拿到parent資料夾的節點
-    // 失敗跟不是目錄都要free後再return
-    if (!p) { free(parent); free(base); return -ENOENT; }
-    if (!S_ISDIR(p->mode)) { free(parent); free(base); return -ENOTDIR; }
-    // 尋找有沒有同名檔案 有就回傳錯誤
-    if (memfs_find_child(p, base)) { free(parent); free(base); return -EEXIST; }
-    // 建立新節點 
-    // S_IFREG用來表示這是一個普通檔案 
-    memfs_node *n = memfs_new_node(base, S_IFREG | (mode & 0777));
-    if (!n) { free(parent); free(base); return -ENOMEM; }
-    // 把新節點加到parent的目錄
-    memfs_add_child(p, n);
-    // 更新節點時間 ＋ 立即保存到硬碟
-    memfs_touch_and_save(n);
-
-    free(parent); free(base);
-    return 0;
+    // 0777是mask為了設定正確的權限
+    int r = create_child(path, S_IFREG | (mode & 0777), NULL); // |是 bitwise OR，用來把「檔案型態 + 權限」合在一起 高位存類型、低位存權限
+    if (!r) touch_and_save(resolve_path(path));
+    return r;
 }
 
-// 在這實作中 功能跟create一樣
+// 建立一般檔案node 若傳入 mode 不是 regular file，會強制轉為一般檔案
 static int memfs_mknod(const char *path, mode_t mode, dev_t rdev) {
     (void)rdev;
-   
-    char *parent = NULL, *base = NULL;
-    int r = memfs_split_parent_base(path, &parent, &base); // 把路徑分成parent跟base
-    if (r) return r;
-
-    memfs_node *p = memfs_resolve(parent);
-    if (!p) { free(parent); free(base); return -ENOENT; }
-    if (!S_ISDIR(p->mode)) { free(parent); free(base); return -ENOTDIR; }
-    // 尋找有沒有同名檔案 有就回傳錯誤
-    if (memfs_find_child(p, base)) { free(parent); free(base); return -EEXIST; }
-
-    // 強制轉成 regular file
-    mode_t m = S_ISREG(mode) ? mode : (S_IFREG | 0644); // 檢查是否為一般檔案 是的話就保留 不是的話就做後面的設定
-    // 建立新節點
-    memfs_node *n = memfs_new_node(base, (m & 0170000) ? m : (S_IFREG | (m & 0777)));
-    if (!n) { free(parent); free(base); return -ENOMEM; }
-    // 把新節點加到parent的目錄
-    memfs_add_child(p, n);
-    // 更新節點時間 ＋ 立即保存到硬碟
-    memfs_touch_and_save(n);
-    // 在memfs_split_parent_base函式裡有呼叫strdup 這個函式會memory alloc
-    free(parent); free(base);
-    return 0;
+    mode_t m = S_ISREG(mode) ? mode : (S_IFREG | 0644);
+    int r = create_child(path, m, NULL);
+    if (!r) touch_and_save(resolve_path(path));
+    return r;
 }
 
-// 建立目錄
+// 創建目錄節點
 static int memfs_mkdir(const char *path, mode_t mode) {
-    if (!g_root) { // 確保根目錄存在
-        int rr = memfs_ensure_root();
-        if (rr) return rr;
-    }
-    char *parent = NULL, *base = NULL;
-    int r = memfs_split_parent_base(path, &parent, &base); // 把路徑分成parent跟base
-    if (r) return r;
-
-    memfs_node *p = memfs_resolve(parent); // 獲得parent的節點
-    if (!p) { free(parent); free(base); return -ENOENT; }
-    // 如果p不是目錄就會return
-    if (!S_ISDIR(p->mode)) { free(parent); free(base); return -ENOTDIR; }
-    // 檢查是否有同名的資料
-    if (memfs_find_child(p, base)) { free(parent); free(base); return -EEXIST; }
-    // 建立新節點並設立權限
-    memfs_node *n = memfs_new_node(base, S_IFDIR | (mode & 0777));
-    if (!n) { free(parent); free(base); return -ENOMEM; }
-    memfs_add_child(p, n);
-    memfs_touch_and_save(n);
-    // 更新節點時間 ＋ 立即保存到硬碟
-    free(parent); free(base);
-    return 0;
+    int r = create_child(path, S_IFDIR | (mode & 0777), NULL);
+    if (!r) touch_and_save(resolve_path(path));
+    return r;
 }
 
-// 讀取符號連結內容：
-// 用來處理readlink("/some/link", buf, size)這個 sys call
-// 將符號連結本身存的「目標路徑字串」複製到 buf 中
-// path 參數是符號連結的路徑 而不是它所指向的真實檔案
-// size是buf放的最大位元組數 避免超出上限
+// // 把symlink指向的target path複製到使用者buffer 
 static int memfs_readlink(const char *path, char *buf, size_t size) {
-    memfs_node *n = memfs_resolve(path); // 獲取link的node
+    node *n = resolve_path(path);
     if (!n) return -ENOENT;
     if (!S_ISLNK(n->mode)) return -EINVAL;
-    // 取得目標路徑(link指向的路徑)字串長度
+
     size_t len = n->linkto ? strlen(n->linkto) : 0;
     if (size == 0) return 0;
-    // 決定要複製的長度 len較小就用len 否則就size
-    size_t tocpy = len < (size - 1) ? len : (size - 1);
-    if (tocpy) memcpy(buf, n->linkto, tocpy);
-    // 加上結尾符號
-    buf[tocpy] = '\0';
+
+    size_t copy = len < size - 1 ? len : size - 1;
+    if (copy) memcpy(buf, n->linkto, copy); // 把 n->linkto 裡的資料，複製 copy 個 byte 到 buf
+    buf[copy] = '\0';
     n->atime = time(NULL);
     return 0;
 }
 
-// 建立符號連結
-// target 連結的目標
-// linkpath 符號連結的名字
+// 建立一個 symbolic link 節點，並記錄它指向的 target path
 static int memfs_symlink(const char *target, const char *linkpath) {
-    char *parent = NULL, *base = NULL;
-    int r = memfs_split_parent_base(linkpath, &parent, &base); //把路徑分成parent base
+    node *n = NULL;
+    int r = create_child(linkpath, S_IFLNK | 0777, &n);
     if (r) return r;
 
-    memfs_node *p = memfs_resolve(parent);
-    if (!p) { free(parent); free(base); return -ENOENT; }
-    if (!S_ISDIR(p->mode)) { free(parent); free(base); return -ENOTDIR; }
-    if (memfs_find_child(p, base)) { free(parent); free(base); return -EEXIST; }
+    n->linkto = strdup(target ? target : "");
+    if (!n->linkto) return -ENOMEM;
+    n->size = (off_t)strlen(n->linkto);
 
-    memfs_node *n = memfs_new_node(base, S_IFLNK | 0777);
-    if (!n) { free(parent); free(base); return -ENOMEM; }
-    n->linkto = strdup(target ? target : ""); // 設定指向的內容
-    n->size = n->linkto ? (off_t)strlen(n->linkto) : 0; // size就是路徑的字元數量
-    
-    // 把新節點加到parent的目錄
-    memfs_add_child(p, n);
-    // 更新節點時間 ＋ 立即保存到硬碟
-    memfs_touch_and_save(n);
-
-    free(parent); free(base);
+    touch_and_save(n);
     return 0;
 }
 
-// 計算整個檔案系統中有多少一般檔案
-static size_t memfs_count_regular_files(memfs_node *n) {
-    if (!n) return 0;
-    size_t cnt = 0;
-    if (S_ISREG(n->mode)) cnt += 1;
-    for (memfs_node *c = n->children; c; c = c->next)
-        cnt += memfs_count_regular_files(c);
-    return cnt;
-}
-
-// 檔案系統的整體資訊（使用量、容量、檔案數量）
-// st是這個函式要更新的
+// 回報整個 filesystem 的容量、檔案數量等統計資訊
 static int memfs_statfs(const char *path, struct statvfs *st) {
-    (void) path;
-    memset(st, 0, sizeof(*st));
+    (void)path;
+    memset(st, 0, sizeof(*st)); // 清空struct
 
-    st->f_namemax = 255; 
-
-   
-    st->f_bsize  = 1; // 基本 block 大小
-    st->f_frsize = 1; // 實際使用的 block 大小
-
-    // 只計一般檔（不含目錄與 symlink）
-    size_t nfiles = memfs_count_regular_files(g_root);
-    st->f_files = nfiles;
-    st->f_ffree = 0; // 沒有可用節點數 
-
-    // 檔案資料總 
-    size_t bytes = memfs_sum_file_bytes(g_root);
-    st->f_blocks = bytes; // 用了多少 block 1byt=1block
-    st->f_bfree  = 0; // 可用block
-    st->f_bavail = 0; // 非root可用block
-
+    st->f_bsize = 1;
+    st->f_frsize = 1;
+    st->f_namemax = 255;
+    st->f_files = count_regular_files(root);
+    st->f_ffree = 0;
+    st->f_blocks = sum_file_bytes(root);
+    st->f_bfree = 0;
+    st->f_bavail = 0;
     return 0;
 }
 
-
+// mount時初始化
 static void *memfs_init(struct fuse_conn_info *conn) {
     (void)conn;
-    if (memfs_ensure_root()) { //// 確保整個檔案系統有跟目錄
+    if (ensure_root()) {
         fprintf(stderr, "memfs: failed to allocate root\n");
         exit(1);
     }
- 
-    memfs_load_all(); // 嘗試從硬碟載入先前儲存的檔案系統 (如果有的話)
+    load_all();
     return NULL;
 }
 
+// 卸載時初始化
 static void memfs_destroy(void *userdata) {
     (void)userdata;
-    memfs_save_all(); // 將記憶體中的檔案系統寫回磁碟
-    // optional: free tree
-    memfs_free_tree(g_root); // 釋放所有節點的記憶體
-
-    g_root = NULL; // 清空全域指標，避免懸掛指標
+    save_all();
+    free_tree(root);
+    root = NULL;
 }
 
-
+// 檔案操作對應到函式
 static struct fuse_operations memfs_ops = {
     .init     = memfs_init,
     .destroy  = memfs_destroy,
-
     .getattr  = memfs_getattr,
     .readdir  = memfs_readdir,
     .statfs   = memfs_statfs,
-
     .open     = memfs_open,
     .read     = memfs_read,
     .write    = memfs_write,
-    // 建立檔案和建立資料夾的邏輯本質上是一樣的，只是節點型別（mode）不同
     .create   = memfs_create,
     .mknod    = memfs_mknod,
     .mkdir    = memfs_mkdir,
     .readlink = memfs_readlink,
     .symlink  = memfs_symlink,
-
 };
 
 int main(int argc, char *argv[]) {
@@ -778,40 +631,26 @@ int main(int argc, char *argv[]) {
             strncpy(tmp, mp, sizeof(tmp) - 1);
             tmp[sizeof(tmp) - 1] = '\0';
 
-        
             char *slash = strrchr(tmp, '/');
-            const char *parent = NULL;
+            const char *parent = "/";
             if (slash) {
-                if (slash == tmp) {
-                  
-                    parent = "/";
-                } else {
-                    *slash = '\0';    
-                    parent = tmp;       
+                if (slash != tmp) {
+                    *slash = '\0';
+                    parent = tmp;
                 }
-            } else {
-                parent = "/";
             }
 
-            // 再從 parent 抓最後一段名稱，當作 image 檔名的一部分
-            char parent_copy[4096];
-            strncpy(parent_copy, parent, sizeof(parent_copy) - 1);
-            parent_copy[sizeof(parent_copy) - 1] = '\0';
+            char copy[4096];
+            strncpy(copy, parent, sizeof(copy) - 1);
+            copy[sizeof(copy) - 1] = '\0';
 
-            char *slash2 = strrchr(parent_copy, '/');
-            const char *base = NULL;
-            if (!slash2) {
-                base = parent_copy;     
-            } else if (slash2[1] == '\0') {
-                base = "root";         
-            } else {
-                base = slash2 + 1;     
-            }
+            char *slash2 = strrchr(copy, '/');
+            const char *base = (!slash2) ? copy : (slash2[1] ? slash2 + 1 : "root");
 
-            snprintf(g_backing_path, sizeof(g_backing_path),
-                     "/tmp/memfs_%s.image", base);
+            snprintf(backing_path, sizeof(backing_path),
+                     "/tmp/memfs_%s.image", base); // 生成 backing image 路徑 拿 mount point 的上一層資料夾名稱，當作 image 名字
         }
     }
 
-    return fuse_main(argc, argv, &memfs_ops, NULL);
+    return fuse_main(argc, argv, &memfs_ops, NULL); // 啟動FUSE
 }
